@@ -7,6 +7,7 @@ from app.api.resume import router as resume_router
 from app.api.retrieval import router as retrieval_router
 from app.api.rag import router as rag_router
 from app.api.ranking import router as ranking_router
+from app.api.workflow import router as workflow_router
 
 # Import all models to ensure they are registered on Base.metadata before creation
 from app.models.employee_profile import EmployeeProfile
@@ -18,8 +19,12 @@ from app.models.resume_chunk import ResumeChunk
 from app.models.job import JobPost
 from app.models.job_application import JobApplication
 
+from app.db.migration import run_migration
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Run pgvector migration before creating tables
+    run_migration(engine)
     # Create tables if they do not exist
     Base.metadata.create_all(bind=engine)
     yield
@@ -43,5 +48,10 @@ app.include_router(
 
 app.include_router(
     ranking_router,
+    prefix="/jobs"
+)
+
+app.include_router(
+    workflow_router,
     prefix="/jobs"
 )

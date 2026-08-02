@@ -4,7 +4,7 @@ candidate_evaluation_service.py
 Evaluates a single candidate against a job description using the Groq LLM.
 
 Pipeline (single call, no agents, no chains):
-    1. Convert retrieved LangChain Documents into a numbered context string.
+    1. Convert retrieved Documents into a numbered context string.
     2. Build the recruiter evaluation prompt.
     3. Call Groq.
     4. Strip markdown fences / parse JSON with the existing safe_parse utility.
@@ -27,7 +27,7 @@ Future extension points:
 import json
 import logging
 
-from langchain_core.documents import Document
+from app.utils.document import Document
 from groq import Groq
 
 from app.core.config import settings

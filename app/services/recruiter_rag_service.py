@@ -4,7 +4,7 @@ recruiter_rag_service.py
 Single-turn RAG pipeline for recruiter queries.
 
 Pipeline:
-    1. Call RetrievalService  →  list[Document]
+    1. Call RetrievalService  →  list[Document] (plain Python dataclass)
     2. Early-exit if nothing was retrieved
     3. Build context string from document page_content
     4. Build system + user prompt
@@ -21,7 +21,7 @@ Design notes
 """
 import logging
 
-from langchain_core.documents import Document
+from app.utils.document import Document
 from sqlalchemy.orm import Session
 from groq import Groq
 

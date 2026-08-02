@@ -1,23 +1,65 @@
-from langchain_core.documents import Document
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-
+from app.utils.document import Document
 from app.schemas.resume import ResumeParsedOutput
+
+# Separator priority for recursive splitting (mirrors LangChain's default).
+_SEPARATORS = ["\n\n", "\n", ". ", " ", ""]
+_CHUNK_SIZE = 800
+_CHUNK_OVERLAP = 150
+
+
+def _split_text(text: str) -> list[str]:
+    """
+    Recursively split `text` into chunks of at most `_CHUNK_SIZE` characters,
+    with `_CHUNK_OVERLAP` characters of overlap between adjacent chunks.
+
+    Tries each separator in `_SEPARATORS` in order; falls back to the next
+    separator when the current one produces pieces that are still too large.
+    """
+    def _split(txt: str, separators: list[str]) -> list[str]:
+        sep = separators[0]
+        rest = separators[1:]
+
+        parts = txt.split(sep) if sep else list(txt)
+        chunks: list[str] = []
+        current = ""
+
+        for part in parts:
+            piece = (current + sep + part) if current else part
+            if len(piece) <= _CHUNK_SIZE:
+                current = piece
+            else:
+                if current:
+                    chunks.append(current)
+                # If the part itself is too large and we have more separators, recurse.
+                if len(part) > _CHUNK_SIZE and rest:
+                    chunks.extend(_split(part, rest))
+                    current = ""
+                else:
+                    current = part
+
+        if current:
+            chunks.append(current)
+
+        return chunks
+
+    raw = _split(text, _SEPARATORS)
+
+    # Apply overlap: each chunk starts with the tail of the previous one.
+    if len(raw) <= 1 or _CHUNK_OVERLAP == 0:
+        return raw
+
+    overlapped: list[str] = [raw[0]]
+    for chunk in raw[1:]:
+        tail = overlapped[-1][-_CHUNK_OVERLAP:]
+        overlapped.append(tail + chunk if tail else chunk)
+
+    return overlapped
 
 
 class ChunkingService:
 
     def __init__(self):
-        self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=800,
-            chunk_overlap=150,
-            separators=[
-                "\n\n",
-                "\n",
-                ". ",
-                " ",
-                ""
-            ]
-        )
+        pass  # no external splitter needed
 
     def _split_if_needed(
         self,
@@ -38,7 +80,7 @@ class ChunkingService:
             ]
 
         # Too large → split it
-        chunks = self.text_splitter.split_text(text)
+        chunks = _split_text(text)
 
         return [
             Document(
