@@ -16,7 +16,6 @@ POST /jobs/{job_id}/workflow/approve
 """
 from __future__ import annotations
 
-import logging
 import uuid
 
 from fastapi import APIRouter, HTTPException, status
@@ -29,8 +28,6 @@ from app.schemas.workflow import (
     WorkflowApproveResponse,
     WorkflowStartResponse,
 )
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -53,19 +50,20 @@ router = APIRouter()
 def start_workflow(job_id: str) -> WorkflowStartResponse:
     """
     Start a new workflow run for ``job_id``.
+
+    The graph executes the ranking node synchronously, then pauses at the
+    Human Approval interrupt.  The caller receives:
+    - ``thread_id``   — opaque run identifier; pass this to the approve endpoint.
+    - ``candidates``  — ranked list ready for HR review.
+    - ``status``      — always ``"paused_for_approval"`` at this point.
     """
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
-
-    logger.info("--------------------------------------------------")
-    logger.info(f"[API] POST /jobs/{job_id}/workflow/start -> Initiating workflow run.")
-    logger.info(f"[API] Generated Thread ID: '{thread_id}'")
 
     try:
         result = app_graph.invoke({"job_id": job_id}, config=config)
     except ValueError as exc:
         message = str(exc)
-        logger.warning(f"[API] Start workflow failed for job_id='{job_id}': {message}")
         if "not found" in message:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -76,7 +74,6 @@ def start_workflow(job_id: str) -> WorkflowStartResponse:
             detail=message,
         )
     except Exception as exc:
-        logger.exception(f"[API] Start workflow unexpected error for job_id='{job_id}'")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An unexpected error occurred while starting the workflow: {exc}",
@@ -86,20 +83,17 @@ def start_workflow(job_id: str) -> WorkflowStartResponse:
     # the __interrupt__ key in the result dict.
     interrupt_payloads = result.get("__interrupt__", [])
     if not interrupt_payloads:
-        logger.error(f"[API] Thread '{thread_id}': Graph finished without triggering interrupt.")
+        # This path is only reached if the graph finished without interrupting,
+        # which should not happen in the current topology.
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Workflow completed without reaching the Human Approval step.",
         )
 
+    # The interrupt value is the list of ranked candidate dicts set by
+    # human_approval_node before calling interrupt().
     raw_candidates: list[dict] = interrupt_payloads[0].value
     candidates = [CandidateRankResult(**c) for c in raw_candidates]
-
-    logger.info(
-        f"[API] Thread '{thread_id}' successfully paused at Human Approval. "
-        f"Surfacing {len(candidates)} ranked candidate(s) to client."
-    )
-    logger.info("--------------------------------------------------")
 
     return WorkflowStartResponse(
         thread_id=thread_id,
@@ -129,34 +123,25 @@ def approve_workflow(
 ) -> WorkflowApproveResponse:
     """
     Resume the paused workflow and record approved candidates.
+
+    Uses ``Command(resume=...)`` to continue execution from the interrupt
+    point inside ``human_approval_node``.  The approved IDs are stored in
+    ``state["approved_candidates"]``.
     """
     config = {"configurable": {"thread_id": body.thread_id}}
-
-    logger.info("--------------------------------------------------")
-    logger.info(
-        f"[API] POST /jobs/{job_id}/workflow/approve -> Resuming thread_id='{body.thread_id}'"
-    )
-    logger.info(f"[API] Submitted HR Approvals: {body.approved_candidates}")
 
     try:
         result = app_graph.invoke(
             Command(resume=body.approved_candidates),
-            config=config,
+            config=config,  
         )
     except Exception as exc:
-        logger.exception(f"[API] Approve workflow error for thread_id='{body.thread_id}'")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An unexpected error occurred while resuming the workflow: {exc}",
         )
 
     approved: list[str] = result.get("approved_candidates", body.approved_candidates)
-
-    logger.info(
-        f"[API] Thread '{body.thread_id}' resumed and completed human_approval_node. "
-        f"Saved approved_candidates={approved}"
-    )
-    logger.info("--------------------------------------------------")
 
     return WorkflowApproveResponse(
         message="Candidate approvals recorded successfully.",

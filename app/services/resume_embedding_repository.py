@@ -9,16 +9,34 @@ HNSW index.  The caller (RetrievalService) receives pre-ranked results
 and only needs to convert them to LangChain Documents.
 """
 import logging
-from typing import Optional
 
-from pgvector.sqlalchemy import Vector
-from sqlalchemy import cast, func
+from sqlalchemy import literal_column, text
 from sqlalchemy.orm import Session
 
 from app.models.resume import Resume
-from app.models.resume_chunk import ResumeChunk, EMBEDDING_DIM
+from app.models.resume_chunk import ResumeChunk
 
 logger = logging.getLogger(__name__)
+
+
+def _vec_literal(embedding: list[float]) -> str:
+    """
+    Serialize a Python float list to a Postgres vector literal string,
+    e.g. '[0.1,0.2,...]'.
+
+    Using a pre-formatted string literal passed through sqlalchemy.text()
+    is the only approach that bypasses SQLAlchemy's compiled-query cache
+    completely.  All ORM-side approaches — literal(), bindparam+cast,
+    func.cast() — carry cache_ok=True somewhere in their chain.  On a cache
+    hit SQLAlchemy reuses the compiled statement but drops the vector value
+    from the parameter map, emitting [parameters: [{}]].  pgvector's
+    bind_processor then receives None and raises
+    "ValueError: expected list or ndarray".
+
+    Inlining the value in a text() fragment sidesteps caching entirely
+    because text() constructs are rebuilt from scratch on every call.
+    """
+    return "[" + ",".join(str(float(v)) for v in embedding) + "]"
 
 
 class ResumeEmbeddingRepository:
@@ -54,19 +72,42 @@ class ResumeEmbeddingRepository:
             )
             return []
 
-        if not query_embedding:
+        if not isinstance(query_embedding, (list, tuple)) or not query_embedding:
             logger.warning(
-                "ResumeEmbeddingRepository: called with an empty query_embedding "
-                "— returning []."
+                "ResumeEmbeddingRepository: called with an invalid or empty "
+                "query_embedding (got %s) — returning [].",
+                type(query_embedding).__name__,
             )
             return []
 
-        # Cast the Python list to a pgvector literal so Postgres can use
-        # the HNSW index.  The `<=>` operator returns cosine *distance*
-        # (0 = identical, 2 = opposite), so similarity = 1 - distance.
-        vec = cast(query_embedding, Vector(EMBEDDING_DIM))
-        distance_expr = ResumeChunk.embedding.op("<=>")(vec)
-        similarity_expr = (1 - distance_expr).label("similarity")
+        # ------------------------------------------------------------------ #
+        # Build the distance expression using sqlalchemy.text().
+        #
+        # WHY text() INSTEAD OF ORM EXPRESSIONS?
+        # ----------------------------------------
+        # All SQLAlchemy expression-level approaches — literal(), bindparam,
+        # cast(), func.cast() — carry cache_ok=True somewhere in their chain.
+        # On a cache hit SQLAlchemy reuses the compiled statement but drops
+        # the vector value from the parameter map, emitting [parameters: [{}]].
+        # pgvector's bind_processor then receives None and raises
+        # "ValueError: expected list or ndarray".
+        #
+        # sqlalchemy.text() constructs are never cached — the string is rebuilt
+        # from scratch on every call — so the value is always present in the
+        # query.  We inline the vector as a Postgres vector string literal
+        # ('[x,y,...]::vector') directly in the text() fragment.
+        # ------------------------------------------------------------------ #
+        vec_str = _vec_literal(query_embedding)
+
+        # text() produces a TextClause which does NOT support .label().
+        # literal_column() produces a ColumnClause — a proper SQL column
+        # expression — which supports .label() and is equally never cached.
+        distance_expr = literal_column(
+            f"resume_chunks.embedding <=> '{vec_str}'::vector"
+        )
+        similarity_expr = literal_column(
+            f"1 - (resume_chunks.embedding <=> '{vec_str}'::vector)"
+        ).label("similarity")
 
         rows = (
             db.query(ResumeChunk, similarity_expr)

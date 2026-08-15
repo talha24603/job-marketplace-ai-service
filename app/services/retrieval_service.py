@@ -107,6 +107,14 @@ class RetrievalService:
             )
             return []
 
+        if not isinstance(query_embedding, list) or not query_embedding:
+            logger.warning(
+                "RetrievalService.retrieve: embed_single returned an invalid "
+                "embedding (got %s) — returning [].",
+                type(query_embedding).__name__,
+            )
+            return []
+
         # ------------------------------------------------------------------ #
         # Step 2 – ANN search via pgvector (single indexed SQL query)
         # ------------------------------------------------------------------ #

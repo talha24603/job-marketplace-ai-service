@@ -71,7 +71,16 @@ class EmbeddingService:
         # OpenAI-compatible shape:  { "data": [{"embedding": [...], "index": 0}, ...] }
         # Sort by index to guarantee order matches the input list.
         items = sorted(data["data"], key=lambda d: d["index"])
-        embeddings = [item["embedding"] for item in items]
+        embeddings: list[list[float]] = []
+        for item in items:
+            vec = item.get("embedding")
+            if not isinstance(vec, list) or not vec:
+                raise ValueError(
+                    f"EmbeddingService: API returned an invalid embedding for "
+                    f"index {item.get('index')}: expected a non-empty list, "
+                    f"got {type(vec).__name__!r}. Full item: {item}"
+                )
+            embeddings.append(vec)
 
         logger.info(
             f"EmbeddingService: embedded {len(texts)} text(s) using "

@@ -51,10 +51,31 @@ def _get_checkpointer():
         from langgraph.checkpoint.postgres import PostgresSaver
         from psycopg_pool import ConnectionPool
 
-        # Clean query parameters for psycopg pool compatibility if needed
-        conninfo = settings.DATABASE_URL.replace("&channel_binding=require", "").replace("?channel_binding=require", "")
-        pool = ConnectionPool(conninfo=conninfo, max_size=10, kwargs={"autocommit": True})
-        
+        # Strip parameters unsupported by psycopg / the pool driver.
+        # channel_binding=require is a libpq-only hint; psycopg_pool rejects it.
+        conninfo = settings.DATABASE_URL
+        for param in ("&channel_binding=require", "?channel_binding=require"):
+            conninfo = conninfo.replace(param, "")
+
+        # min_size=0  → no connections are pre-opened at startup; they are
+        #               created on demand, avoiding stale SSL state.
+        # max_size=10 → cap concurrent DB connections.
+        # reconnect_attempts → automatically recover from dropped connections
+        #               (Neon serverless pooler closes idle SSL connections).
+        # reconnect_failed  → log but do not crash; the next request retries.
+        pool = ConnectionPool(
+            conninfo=conninfo,
+            min_size=0,
+            max_size=10,
+            reconnect_attempts=5,
+            reconnect_failed=lambda pool: logger.warning(
+                "PostgreSQL connection pool failed to reconnect; will retry on next request."
+            ),
+            kwargs={"autocommit": True},
+        )
+        # Validate connectivity before the graph is compiled.
+        pool.open(wait=True, timeout=10)
+
         checkpointer = PostgresSaver(pool)
         checkpointer.setup()
         logger.info("LangGraph checkpointer initialized using PostgreSQL.")
