@@ -5,11 +5,14 @@ Node functions for the candidate ranking LangGraph workflow.
 
 Nodes
 -----
-ranking_node        : Calls CandidateRankingService and stores ranked results
-                      in the graph state.
-human_approval_node : Pauses the workflow via interrupt(), forwards ranked
-                      candidates to the caller, then stores the HR-approved
-                      candidate IDs upon resume.
+ranking_node              : Calls CandidateRankingService and stores ranked results
+                            in the graph state.
+human_approval_node       : Pauses the workflow via interrupt(), forwards ranked
+                            candidates to the caller, then stores the HR-approved
+                            candidate IDs upon resume.
+send_interview_emails_node: Sends personalised interview-invitation emails to every
+                            HR-approved candidate via GmailService.  Individual
+                            failures are recorded without stopping the workflow.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ import logging
 from app.db.session import SessionLocal
 from app.graph.state import RankingState
 from app.services.candidate_ranking_service import CandidateRankingService
+from app.services.ranking_repository import RankingRepository, INTERVIEW_INVITED_STATUS
 
 from langgraph.types import interrupt
 
@@ -107,3 +111,220 @@ def human_approval_node(state: RankingState) -> dict:
     logger.info("==================================================")
 
     return {"approved_candidates": approved_candidates}
+
+
+# ---------------------------------------------------------------------------
+# Send interview emails node
+# ---------------------------------------------------------------------------
+
+def send_interview_emails_node(state: RankingState) -> dict:
+    """
+    Send personalised interview-invitation emails to every HR-approved candidate.
+
+    Reads ``approved_candidates`` (list of EmployeeProfile IDs) from state,
+    looks up each candidate's profile and the job record, then calls
+    ``GmailService`` for each one.
+
+    Design principles
+    -----------------
+    * **Per-candidate isolation** — each candidate is wrapped in its own
+      try/except so one failure never prevents others from receiving an email.
+    * **Duplicate protection** — before sending, the node checks whether
+      ``JobApplication.status`` is already ``INTERVIEW_INVITED``.  If it is,
+      the candidate is skipped and recorded with ``status="skipped"``.
+    * **Minimal DB scope** — one session for the whole node; individual
+      ``mark_interview_invited`` calls commit per-candidate so the guard is
+      effective even if the node partially fails.
+    * **No credential leakage** — ``GmailService`` errors are caught and
+      their ``type().__name__`` is recorded; raw exception messages (which
+      may contain token snippets) are not propagated to state.
+
+    Args:
+        state: Current graph state with at least ``job_id`` and
+               ``approved_candidates``.
+
+    Returns:
+        Partial state update with ``email_results`` populated.
+    """
+    # Import here so tests can mock GmailService before this module is used.
+    from app.services.gmail_service import GmailService, GmailServiceError
+    from app.core.config import settings
+
+    job_id: str = state.get("job_id", "")
+    approved_candidates: list[str] = state.get("approved_candidates", [])
+
+    logger.info("==================================================")
+    logger.info("[LANGGRAPH NODE: send_interview_emails_node] Starting.")
+    logger.info(
+        f"[LANGGRAPH NODE: send_interview_emails_node] "
+        f"job_id='{job_id}', approved_candidates_count={len(approved_candidates)}"
+    )
+
+    email_results: list[dict] = []
+
+    if not approved_candidates:
+        logger.info(
+            "[LANGGRAPH NODE: send_interview_emails_node] "
+            "No approved candidates — skipping email step."
+        )
+        logger.info("==================================================")
+        return {"email_results": email_results}
+
+    db = SessionLocal()
+    gmail = GmailService()
+
+    try:
+        # ------------------------------------------------------------------ #
+        # Fetch the job record (title + company for email content)
+        # ------------------------------------------------------------------ #
+        job = RankingRepository.get_job_by_id(db, job_id)
+        if job is None:
+            logger.error(
+                "[LANGGRAPH NODE: send_interview_emails_node] "
+                "Job not found for job_id='%s'. Cannot send emails.",
+                job_id,
+            )
+            # Record every approved candidate as failed.
+            for candidate_id in approved_candidates:
+                email_results.append({
+                    "candidate_id": candidate_id,
+                    "email": "",
+                    "status": "failed",
+                    "error": f"Job record not found for job_id='{job_id}'.",
+                })
+            return {"email_results": email_results}
+
+        job_title: str = job.title
+        company_name: str = job.company or settings.COMPANY_NAME
+        scheduling_url: str = settings.INTERVIEW_SCHEDULING_URL
+
+        logger.info(
+            "[LANGGRAPH NODE: send_interview_emails_node] "
+            "Job resolved: title='%s', company='%s'.",
+            job_title,
+            company_name,
+        )
+
+        # ------------------------------------------------------------------ #
+        # Process each approved candidate individually
+        # ------------------------------------------------------------------ #
+        for candidate_id in approved_candidates:
+            result: dict = {"candidate_id": candidate_id, "email": ""}
+
+            try:
+                # Step 1: Fetch candidate profile.
+                profile = RankingRepository.get_candidate_profile(db, candidate_id)
+                if profile is None:
+                    logger.warning(
+                        "[LANGGRAPH NODE: send_interview_emails_node] "
+                        "Profile not found for candidate_id='%s'. Skipping.",
+                        candidate_id,
+                    )
+                    result.update({
+                        "status": "skipped",
+                        "error": "Candidate profile not found in database.",
+                    })
+                    email_results.append(result)
+                    continue
+
+                candidate_email: str = (profile.email or "").strip()
+                candidate_name: str = profile.name or candidate_id
+                result["email"] = candidate_email
+
+                if not candidate_email:
+                    logger.warning(
+                        "[LANGGRAPH NODE: send_interview_emails_node] "
+                        "No email address for candidate_id='%s' (name='%s'). Skipping.",
+                        candidate_id,
+                        candidate_name,
+                    )
+                    result.update({
+                        "status": "skipped",
+                        "error": "Candidate has no email address on record.",
+                    })
+                    email_results.append(result)
+                    continue
+
+                # Step 2: Duplicate-send protection.
+                application = RankingRepository.get_application(db, candidate_id, job_id)
+                if application and application.status == INTERVIEW_INVITED_STATUS:
+                    logger.info(
+                        "[LANGGRAPH NODE: send_interview_emails_node] "
+                        "Candidate '%s' already has status=%s. Skipping duplicate send.",
+                        candidate_id,
+                        INTERVIEW_INVITED_STATUS,
+                    )
+                    result.update({
+                        "status": "skipped",
+                        "error": "Invitation already sent in a previous run.",
+                    })
+                    email_results.append(result)
+                    continue
+
+                # Step 3: Send email.
+                logger.info(
+                    "[LANGGRAPH NODE: send_interview_emails_node] "
+                    "Sending invitation to '%s' (%s)...",
+                    candidate_name,
+                    candidate_email,
+                )
+                message_id = gmail.send_interview_email(
+                    candidate_name=candidate_name,
+                    candidate_email=candidate_email,
+                    job_title=job_title,
+                    company_name=company_name,
+                    scheduling_url=scheduling_url,
+                )
+
+                # Step 4: Persist status — commit per-candidate for safety.
+                RankingRepository.mark_interview_invited(db, candidate_id, job_id)
+
+                result.update({"status": "sent", "message_id": message_id})
+                logger.info(
+                    "[LANGGRAPH NODE: send_interview_emails_node] "
+                    "Email sent to '%s' (message_id=%s).",
+                    candidate_email,
+                    message_id,
+                )
+
+            except GmailServiceError as exc:
+                # Record the error type only — not the full message which
+                # may contain token/credential fragments.
+                error_summary = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "[LANGGRAPH NODE: send_interview_emails_node] "
+                    "GmailServiceError for candidate_id='%s': %s",
+                    candidate_id,
+                    type(exc).__name__,
+                )
+                result.update({"status": "failed", "error": error_summary})
+
+            except Exception as exc:
+                error_summary = f"Unexpected error: {type(exc).__name__}"
+                logger.exception(
+                    "[LANGGRAPH NODE: send_interview_emails_node] "
+                    "Unexpected error for candidate_id='%s': %s",
+                    candidate_id,
+                    type(exc).__name__,
+                )
+                result.update({"status": "failed", "error": error_summary})
+
+            email_results.append(result)
+
+    finally:
+        db.close()
+
+    sent_count = sum(1 for r in email_results if r.get("status") == "sent")
+    failed_count = sum(1 for r in email_results if r.get("status") == "failed")
+    skipped_count = sum(1 for r in email_results if r.get("status") == "skipped")
+
+    logger.info(
+        "[LANGGRAPH NODE: send_interview_emails_node] Complete. "
+        "sent=%d, failed=%d, skipped=%d.",
+        sent_count,
+        failed_count,
+        skipped_count,
+    )
+    logger.info("==================================================")
+
+    return {"email_results": email_results}

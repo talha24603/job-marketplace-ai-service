@@ -12,10 +12,13 @@ ranked_candidates   : Ordered list of candidate evaluation results produced by
                       for the SQLite checkpointer.
 approved_candidates : Candidate IDs selected by HR during the Human Approval
                       step.  Populated only after the workflow is resumed.
+email_results       : Per-candidate email-send outcomes recorded by the
+                      send_interview_emails_node.  Each element is a dict with
+                      at minimum ``candidate_id``, ``email``, and ``status``
+                      (``"sent"``, ``"failed"``, or ``"skipped"``).
 """
 from __future__ import annotations
 
-from typing import Optional
 from typing_extensions import TypedDict
 
 
@@ -41,4 +44,18 @@ class RankingState(TypedDict, total=False):
     """
     Candidate IDs approved by HR.  Set only after ``human_approval_node``
     is resumed via ``Command(resume=...)``.
+    """
+
+    email_results: list[dict]
+    """
+    Per-candidate email-send outcomes from ``send_interview_emails_node``.
+
+    Each dict contains:
+    - ``candidate_id`` (str)   – EmployeeProfile.id
+    - ``email``        (str)   – recipient address
+    - ``status``       (str)   – ``"sent"`` | ``"failed"`` | ``"skipped"``
+    - ``message_id``   (str)   – Gmail message ID (only when status=="sent")
+    - ``error``        (str)   – human-readable reason (only when status!="sent")
+
+    All dicts are JSON-serialisable so the SQLite checkpointer can persist them.
     """

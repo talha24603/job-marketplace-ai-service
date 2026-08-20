@@ -7,6 +7,8 @@ Responsibilities:
   - Fetch a JobPost by ID.
   - Fetch all candidate IDs who applied for a given job.
   - Fetch a candidate's EmployeeProfile (for display name).
+  - Fetch a candidate's JobApplication (for duplicate-send protection).
+  - Mark a candidate's application as INTERVIEW_INVITED.
 
 This module contains NO business logic — it only issues database queries.
 
@@ -23,6 +25,10 @@ from app.models.job import JobPost
 from app.models.job_application import JobApplication
 
 logger = logging.getLogger(__name__)
+
+# Status written to JobApplication.status after a successful invitation email.
+# Checked before each send to prevent duplicate emails on workflow retry.
+INTERVIEW_INVITED_STATUS = "INTERVIEW_INVITED"
 
 
 class RankingRepository:
@@ -54,3 +60,53 @@ class RankingRepository:
             .filter(EmployeeProfile.id == candidate_id)
             .first()
         )
+
+    @staticmethod
+    def get_application(
+        db: Session, candidate_id: str, job_id: str
+    ) -> JobApplication | None:
+        """
+        Return the JobApplication linking a candidate to a job, or None.
+
+        Used by the email node to check whether an invitation was already
+        sent (via status field) before attempting another send.
+        """
+        return (
+            db.query(JobApplication)
+            .filter(
+                JobApplication.employeeProfileId == candidate_id,
+                JobApplication.jobPostId == job_id,
+            )
+            .first()
+        )
+
+    @staticmethod
+    def mark_interview_invited(
+        db: Session, candidate_id: str, job_id: str
+    ) -> None:
+        """
+        Set JobApplication.status = INTERVIEW_INVITED for the given
+        candidate + job pair and commit immediately.
+
+        Committing per-candidate means the guard is in place even if a
+        later candidate in the same batch fails, preventing duplicate
+        emails on workflow retry.
+
+        Does nothing (silently) if no matching application row is found.
+        """
+        updated = (
+            db.query(JobApplication)
+            .filter(
+                JobApplication.employeeProfileId == candidate_id,
+                JobApplication.jobPostId == job_id,
+            )
+            .update({"status": INTERVIEW_INVITED_STATUS})
+        )
+        db.commit()
+        if updated:
+            logger.debug(
+                "RankingRepository: marked candidate_id='%s' job_id='%s' as %s.",
+                candidate_id,
+                job_id,
+                INTERVIEW_INVITED_STATUS,
+            )

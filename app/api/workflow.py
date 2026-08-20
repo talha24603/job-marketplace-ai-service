@@ -24,6 +24,7 @@ from langgraph.types import Command
 from app.graph.workflow import app_graph
 from app.schemas.ranking import CandidateRankResult
 from app.schemas.workflow import (
+    EmailResult,
     WorkflowApproveRequest,
     WorkflowApproveResponse,
     WorkflowStartResponse,
@@ -122,18 +123,19 @@ def approve_workflow(
     body: WorkflowApproveRequest,
 ) -> WorkflowApproveResponse:
     """
-    Resume the paused workflow and record approved candidates.
+    Resume the paused workflow, record approved candidates, and send emails.
 
     Uses ``Command(resume=...)`` to continue execution from the interrupt
-    point inside ``human_approval_node``.  The approved IDs are stored in
-    ``state["approved_candidates"]``.
+    point inside ``human_approval_node``.  The graph then proceeds through
+    ``send_interview_emails_node`` before reaching END.  Email outcomes are
+    extracted from the final state and returned to the caller.
     """
     config = {"configurable": {"thread_id": body.thread_id}}
 
     try:
         result = app_graph.invoke(
             Command(resume=body.approved_candidates),
-            config=config,  
+            config=config,
         )
     except Exception as exc:
         raise HTTPException(
@@ -143,9 +145,16 @@ def approve_workflow(
 
     approved: list[str] = result.get("approved_candidates", body.approved_candidates)
 
+    # Extract per-candidate email outcomes from the graph state.
+    raw_email_results: list[dict] = result.get("email_results", [])
+    email_results: list[EmailResult] = [
+        EmailResult(**r) for r in raw_email_results
+    ]
+
     return WorkflowApproveResponse(
-        message="Candidate approvals recorded successfully.",
+        message="Interview invitations processed.",
         thread_id=body.thread_id,
-        status="approved",
+        status="completed",
         approved_candidates=approved,
+        email_results=email_results,
     )

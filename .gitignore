@@ -147,3 +147,7 @@ cython_debug/
 .idea/
 *.swp
 *.swo
+
+# Google OAuth credentials — must NEVER be committed to source control
+credentials.json
+gmail_token.json

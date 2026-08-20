@@ -25,7 +25,22 @@ def _register_vector(dbapi_conn, connection_record):
         logger.debug("pgvector codec registration skipped: %s", exc)
 
 
-engine = create_engine(settings.DATABASE_URL)
+engine = create_engine(
+    settings.DATABASE_URL,
+    # Test every connection before handing it to application code.
+    # Transparently replaces connections that were closed by Neon's
+    # serverless pooler (SSL connection has been closed unexpectedly).
+    pool_pre_ping=True,
+    # Proactively retire connections after 5 minutes so they are
+    # recycled before Neon's idle timeout kills them server-side.
+    pool_recycle=300,
+    # Pool sizing — 5 persistent + 10 overflow covers typical FastAPI
+    # concurrency without exhausting Neon's connection limit.
+    pool_size=5,
+    max_overflow=10,
+    # Wait at most 30 s for a free connection before raising.
+    pool_timeout=30,
+)
 
 # Attach codec registration to every new connection in the pool.
 event.listen(engine, "connect", _register_vector)
