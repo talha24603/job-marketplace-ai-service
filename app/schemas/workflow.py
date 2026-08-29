@@ -6,10 +6,11 @@ endpoints.
 
 Schemas
 -------
-WorkflowStartResponse   : Returned by POST /jobs/{job_id}/workflow/start
-WorkflowApproveRequest  : Body expected by POST /jobs/{job_id}/workflow/approve
-EmailResult             : Per-candidate email-send outcome (part of approve response)
-WorkflowApproveResponse : Returned by POST /jobs/{job_id}/workflow/approve
+WorkflowStartResponse        : Returned by POST /jobs/{job_id}/workflow/start
+WorkflowApproveRequest       : Body expected by POST /jobs/{job_id}/workflow/approve
+EmailResult                  : Per-candidate email-send outcome (part of approve response)
+WorkflowApproveResponse      : Returned by POST /jobs/{job_id}/workflow/approve
+WorkflowEmailResultsResponse : Returned by GET /jobs/{job_id}/workflow/{thread_id}/email-results
 """
 from __future__ import annotations
 
@@ -76,21 +77,25 @@ class EmailResult(BaseModel):
         ...,
         description="EmployeeProfile.id of the candidate.",
     )
+    candidate_name: Optional[str] = Field(
+        default=None,
+        description="Display name of the candidate.",
+    )
     email: str = Field(
         default="",
         description="Recipient email address (empty if the profile had none).",
     )
     status: str = Field(
         ...,
-        description="'sent' | 'failed' | 'skipped'.",
+        description="'sent' | 'failed' | 'already_sent'.",
     )
     message_id: Optional[str] = Field(
         default=None,
-        description="Gmail message ID returned by the API on a successful send.",
+        description="Gmail message ID returned by the API on a successful send or previous send.",
     )
     error: Optional[str] = Field(
         default=None,
-        description="Human-readable error description when status is 'failed' or 'skipped'.",
+        description="Human-readable error description when status is 'failed'.",
     )
 
 
@@ -111,14 +116,54 @@ class WorkflowApproveResponse(BaseModel):
     )
     status: str = Field(
         default="completed",
-        description="Fixed value confirming the full post-approval workflow completed.",
+        description="'completed' if all invitations succeeded, or 'completed_with_errors' if any failed.",
     )
     approved_candidates: list[str] = Field(
         ...,
         description="The approved candidate IDs as stored in the graph state.",
     )
+    sent_count: int = Field(
+        default=0,
+        description="Number of candidates whose invitations were sent or were already sent.",
+    )
+    failed_count: int = Field(
+        default=0,
+        description="Number of candidates whose invitations failed.",
+    )
     email_results: list[EmailResult] = Field(
         default_factory=list,
         description="Per-candidate email send outcomes from send_interview_emails_node.",
     )
+
+
+class WorkflowEmailResultsResponse(BaseModel):
+    """
+    Response from GET /jobs/{job_id}/workflow/{thread_id}/email-results.
+    """
+
+    job_id: str = Field(
+        ...,
+        description="Job post identifier.",
+    )
+    thread_id: Optional[str] = Field(
+        default=None,
+        description="Workflow thread identifier if associated with a specific run.",
+    )
+    status: str = Field(
+        default="completed",
+        description="'completed' if all invitations succeeded, 'completed_with_errors' if any failed, or 'pending'.",
+    )
+    sent_count: int = Field(
+        default=0,
+        description="Number of candidates whose invitations were sent or were already sent.",
+    )
+    failed_count: int = Field(
+        default=0,
+        description="Number of candidates whose invitations failed.",
+    )
+    email_results: list[EmailResult] = Field(
+        default_factory=list,
+        description="Per-candidate email delivery outcomes.",
+    )
+
 

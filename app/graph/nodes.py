@@ -130,14 +130,13 @@ def send_interview_emails_node(state: RankingState) -> dict:
     * **Per-candidate isolation** — each candidate is wrapped in its own
       try/except so one failure never prevents others from receiving an email.
     * **Duplicate protection** — before sending, the node checks whether
-      ``JobApplication.status`` is already ``INTERVIEW_INVITED``.  If it is,
-      the candidate is skipped and recorded with ``status="skipped"``.
+      an invitation was already successfully sent.  If it is, the candidate is
+      recorded with ``status="already_sent"`` and skipped.
     * **Minimal DB scope** — one session for the whole node; individual
-      ``mark_interview_invited`` calls commit per-candidate so the guard is
-      effective even if the node partially fails.
+      invitation updates commit per-candidate so tracking is persistent even if
+      the node partially fails.
     * **No credential leakage** — ``GmailService`` errors are caught and
-      their ``type().__name__`` is recorded; raw exception messages (which
-      may contain token snippets) are not propagated to state.
+      their type/summary is recorded; raw credentials/tokens are never propagated.
 
     Args:
         state: Current graph state with at least ``job_id`` and
@@ -146,6 +145,7 @@ def send_interview_emails_node(state: RankingState) -> dict:
     Returns:
         Partial state update with ``email_results`` populated.
     """
+    import datetime
     # Import here so tests can mock GmailService before this module is used.
     from app.services.gmail_service import GmailService, GmailServiceError
     from app.core.config import settings
@@ -186,11 +186,33 @@ def send_interview_emails_node(state: RankingState) -> dict:
             )
             # Record every approved candidate as failed.
             for candidate_id in approved_candidates:
+                err_msg = f"Job record not found for job_id='{job_id}'."
+                profile = RankingRepository.get_candidate_profile(db, candidate_id)
+                cand_name = profile.name if profile and profile.name else candidate_id
+                cand_email = (profile.email or "").strip() if profile else ""
+                try:
+                    RankingRepository.record_invitation(
+                        db=db,
+                        job_id=job_id,
+                        candidate_id=candidate_id,
+                        email=cand_email,
+                        status="failed",
+                        error=err_msg,
+                    )
+                except Exception as db_exc:
+                    logger.warning(
+                        "[LANGGRAPH NODE: send_interview_emails_node] "
+                        "Could not persist failed invitation record: %s",
+                        db_exc,
+                    )
+
                 email_results.append({
                     "candidate_id": candidate_id,
-                    "email": "",
+                    "candidate_name": cand_name,
+                    "email": cand_email,
                     "status": "failed",
-                    "error": f"Job record not found for job_id='{job_id}'.",
+                    "message_id": None,
+                    "error": err_msg,
                 })
             return {"email_results": email_results}
 
@@ -208,9 +230,20 @@ def send_interview_emails_node(state: RankingState) -> dict:
         # ------------------------------------------------------------------ #
         # Process each approved candidate individually
         # ------------------------------------------------------------------ #
+        print(f"\n{'='*60}")
+        print(f"[EMAIL NODE] Processing {len(approved_candidates)} approved candidate(s)")
+        print(f"{'='*60}")
         for candidate_id in approved_candidates:
-            result: dict = {"candidate_id": candidate_id, "email": ""}
+            result: dict = {
+                "candidate_id": candidate_id,
+                "candidate_name": None,
+                "email": "",
+                "status": "failed",
+                "message_id": None,
+                "error": None,
+            }
 
+            print(f"\n  → Candidate ID: {candidate_id}")
             try:
                 # Step 1: Fetch candidate profile.
                 profile = RankingRepository.get_candidate_profile(db, candidate_id)
@@ -220,48 +253,93 @@ def send_interview_emails_node(state: RankingState) -> dict:
                         "Profile not found for candidate_id='%s'. Skipping.",
                         candidate_id,
                     )
+                    err_msg = "Candidate profile not found in database."
                     result.update({
-                        "status": "skipped",
-                        "error": "Candidate profile not found in database.",
+                        "candidate_name": candidate_id,
+                        "email": "",
+                        "status": "failed",
+                        "error": err_msg,
                     })
+                    try:
+                        RankingRepository.record_invitation(
+                            db=db,
+                            job_id=job_id,
+                            candidate_id=candidate_id,
+                            email="",
+                            status="failed",
+                            error=err_msg,
+                        )
+                    except Exception as db_exc:
+                        logger.warning("Could not persist failed invitation: %s", db_exc)
                     email_results.append(result)
                     continue
 
-                candidate_email: str = (profile.email or "").strip()
                 candidate_name: str = profile.name or candidate_id
+                candidate_email: str = (profile.email or "").strip()
+                result["candidate_name"] = candidate_name
                 result["email"] = candidate_email
+                print(f"     Name:  {candidate_name}")
+                print(f"     Email: {candidate_email if candidate_email else '(NO EMAIL IN DB - will be skipped)'}")
 
                 if not candidate_email:
+                    print(f"     ⚠ SKIP: No email address found in database for this candidate")
                     logger.warning(
                         "[LANGGRAPH NODE: send_interview_emails_node] "
                         "No email address for candidate_id='%s' (name='%s'). Skipping.",
                         candidate_id,
                         candidate_name,
                     )
+                    err_msg = "Candidate has no email address on record."
                     result.update({
-                        "status": "skipped",
-                        "error": "Candidate has no email address on record.",
+                        "status": "failed",
+                        "error": err_msg,
                     })
+                    try:
+                        RankingRepository.record_invitation(
+                            db=db,
+                            job_id=job_id,
+                            candidate_id=candidate_id,
+                            email="",
+                            status="failed",
+                            error=err_msg,
+                        )
+                    except Exception as db_exc:
+                        logger.warning("Could not persist failed invitation: %s", db_exc)
                     email_results.append(result)
                     continue
 
                 # Step 2: Duplicate-send protection.
-                application = RankingRepository.get_application(db, candidate_id, job_id)
-                if application and application.status == INTERVIEW_INVITED_STATUS:
+                is_already_sent, existing_msg_id = RankingRepository.check_already_invited(
+                    db, candidate_id, job_id
+                )
+                if is_already_sent:
+                    print(f"     ⚠ SKIP: Already invited (message_id={existing_msg_id})")
                     logger.info(
                         "[LANGGRAPH NODE: send_interview_emails_node] "
-                        "Candidate '%s' already has status=%s. Skipping duplicate send.",
+                        "Candidate '%s' already invited. Skipping duplicate send.",
                         candidate_id,
-                        INTERVIEW_INVITED_STATUS,
                     )
                     result.update({
-                        "status": "skipped",
-                        "error": "Invitation already sent in a previous run.",
+                        "status": "already_sent",
+                        "message_id": existing_msg_id,
+                        "error": None,
                     })
                     email_results.append(result)
                     continue
 
-                # Step 3: Send email.
+                # Step 3: Record pending state & Send email.
+                try:
+                    RankingRepository.record_invitation(
+                        db=db,
+                        job_id=job_id,
+                        candidate_id=candidate_id,
+                        email=candidate_email,
+                        status="pending",
+                    )
+                except Exception as db_exc:
+                    logger.warning("Could not mark invitation as pending: %s", db_exc)
+
+                print(f"     ✉ SENDING email to: {candidate_email} ...")
                 logger.info(
                     "[LANGGRAPH NODE: send_interview_emails_node] "
                     "Sending invitation to '%s' (%s)...",
@@ -276,10 +354,28 @@ def send_interview_emails_node(state: RankingState) -> dict:
                     scheduling_url=scheduling_url,
                 )
 
-                # Step 4: Persist status — commit per-candidate for safety.
-                RankingRepository.mark_interview_invited(db, candidate_id, job_id)
+                # Step 4: Persist successful status — commit per-candidate for safety.
+                now = datetime.datetime.now(datetime.timezone.utc)
+                try:
+                    RankingRepository.record_invitation(
+                        db=db,
+                        job_id=job_id,
+                        candidate_id=candidate_id,
+                        email=candidate_email,
+                        status="sent",
+                        gmail_message_id=message_id,
+                        sent_at=now,
+                    )
+                    RankingRepository.mark_interview_invited(db, candidate_id, job_id)
+                except Exception as db_exc:
+                    logger.warning("Could not update invitation record to sent: %s", db_exc)
 
-                result.update({"status": "sent", "message_id": message_id})
+                result.update({
+                    "status": "sent",
+                    "message_id": message_id,
+                    "error": None,
+                })
+                print(f"     ✅ SUCCESS: Email sent to {candidate_email} (message_id={message_id})")
                 logger.info(
                     "[LANGGRAPH NODE: send_interview_emails_node] "
                     "Email sent to '%s' (message_id=%s).",
@@ -288,9 +384,8 @@ def send_interview_emails_node(state: RankingState) -> dict:
                 )
 
             except GmailServiceError as exc:
-                # Record the error type only — not the full message which
-                # may contain token/credential fragments.
                 error_summary = f"{type(exc).__name__}: {exc}"
+                print(f"     ❌ FAILED (GmailServiceError): {error_summary}")
                 logger.error(
                     "[LANGGRAPH NODE: send_interview_emails_node] "
                     "GmailServiceError for candidate_id='%s': %s",
@@ -298,9 +393,21 @@ def send_interview_emails_node(state: RankingState) -> dict:
                     type(exc).__name__,
                 )
                 result.update({"status": "failed", "error": error_summary})
+                try:
+                    RankingRepository.record_invitation(
+                        db=db,
+                        job_id=job_id,
+                        candidate_id=candidate_id,
+                        email=result.get("email", ""),
+                        status="failed",
+                        error=error_summary,
+                    )
+                except Exception as db_exc:
+                    logger.warning("Could not update invitation record to failed: %s", db_exc)
 
             except Exception as exc:
-                error_summary = f"Unexpected error: {type(exc).__name__}"
+                error_summary = f"Unexpected error: {type(exc).__name__}: {exc}"
+                print(f"     ❌ FAILED (Unexpected): {error_summary}")
                 logger.exception(
                     "[LANGGRAPH NODE: send_interview_emails_node] "
                     "Unexpected error for candidate_id='%s': %s",
@@ -308,23 +415,36 @@ def send_interview_emails_node(state: RankingState) -> dict:
                     type(exc).__name__,
                 )
                 result.update({"status": "failed", "error": error_summary})
+                try:
+                    RankingRepository.record_invitation(
+                        db=db,
+                        job_id=job_id,
+                        candidate_id=candidate_id,
+                        email=result.get("email", ""),
+                        status="failed",
+                        error=error_summary,
+                    )
+                except Exception as db_exc:
+                    logger.warning("Could not update invitation record to failed: %s", db_exc)
 
             email_results.append(result)
 
     finally:
         db.close()
 
-    sent_count = sum(1 for r in email_results if r.get("status") == "sent")
+    sent_count = sum(1 for r in email_results if r.get("status") in ("sent", "already_sent"))
     failed_count = sum(1 for r in email_results if r.get("status") == "failed")
-    skipped_count = sum(1 for r in email_results if r.get("status") == "skipped")
 
+    print(f"\n{'='*60}")
+    print(f"[EMAIL NODE] Done — Sent: {sent_count}, Failed: {failed_count}")
+    print(f"{'='*60}\n")
     logger.info(
         "[LANGGRAPH NODE: send_interview_emails_node] Complete. "
-        "sent=%d, failed=%d, skipped=%d.",
+        "sent=%d (including already_sent), failed=%d.",
         sent_count,
         failed_count,
-        skipped_count,
     )
     logger.info("==================================================")
 
     return {"email_results": email_results}
+

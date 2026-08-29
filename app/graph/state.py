@@ -14,8 +14,8 @@ approved_candidates : Candidate IDs selected by HR during the Human Approval
                       step.  Populated only after the workflow is resumed.
 email_results       : Per-candidate email-send outcomes recorded by the
                       send_interview_emails_node.  Each element is a dict with
-                      at minimum ``candidate_id``, ``email``, and ``status``
-                      (``"sent"``, ``"failed"``, or ``"skipped"``).
+                      at minimum ``candidate_id``, ``candidate_name``, ``email``, and ``status``
+                      (``"sent"``, ``"failed"``, or ``"already_sent"``).
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class RankingState(TypedDict, total=False):
     """
     Sorted list of candidate evaluation results (highest overall_score first).
     Each dict is the ``model_dump()`` of a ``CandidateRankResult`` Pydantic
-    instance so the data survives SQLite serialisation.
+    instance so the data survives serialization.
     """
 
     approved_candidates: list[str]
@@ -51,11 +51,13 @@ class RankingState(TypedDict, total=False):
     Per-candidate email-send outcomes from ``send_interview_emails_node``.
 
     Each dict contains:
-    - ``candidate_id`` (str)   – EmployeeProfile.id
-    - ``email``        (str)   – recipient address
-    - ``status``       (str)   – ``"sent"`` | ``"failed"`` | ``"skipped"``
-    - ``message_id``   (str)   – Gmail message ID (only when status=="sent")
-    - ``error``        (str)   – human-readable reason (only when status!="sent")
+    - ``candidate_id``   (str)        – EmployeeProfile.id
+    - ``candidate_name`` (str | None) – Display name of candidate
+    - ``email``          (str)        – Recipient address
+    - ``status``         (str)        – ``"sent"`` | ``"failed"`` | ``"already_sent"``
+    - ``message_id``     (str | None) – Gmail message ID (when status=="sent" or "already_sent")
+    - ``error``          (str | None) – Human-readable reason (when status=="failed")
 
-    All dicts are JSON-serialisable so the SQLite checkpointer can persist them.
+    All dicts are JSON-serialisable so the checkpointer can persist them.
     """
+

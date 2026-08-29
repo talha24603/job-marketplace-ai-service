@@ -19,6 +19,7 @@ from app.models.experience import Experience
 from app.models.resume_chunk import ResumeChunk
 from app.models.job import JobPost
 from app.models.job_application import JobApplication
+from app.models.interview_invitation import InterviewInvitation
 
 from app.db.migration import run_migration
 

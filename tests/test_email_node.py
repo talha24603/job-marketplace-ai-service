@@ -1,4 +1,4 @@
-﻿"""
+"""
 tests/test_email_node.py
 -------------------------
 Unit tests for send_interview_emails_node.
@@ -24,10 +24,9 @@ Top-level imports in nodes.py are patched at the nodes module:
 
   patch("app.graph.nodes.SessionLocal")
   patch("app.graph.nodes.RankingRepository")
-  patch("app.graph.nodes.INTERVIEW_INVITED_STATUS", "INTERVIEW_INVITED")
 """
 import pytest
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, patch
 
 
 # ---------------------------------------------------------------------------
@@ -49,21 +48,9 @@ def _make_job(title: str = "Software Engineer", company: str = "Acme Corp"):
     return j
 
 
-def _make_application(status: str = "PENDING"):
-    a = MagicMock()
-    a.status = status
-    return a
-
-
 def _run_node(state: dict, gmail_mock=None, repo_overrides: dict = None):
     """
     Run send_interview_emails_node with all external dependencies mocked.
-
-    Patch targets:
-    - app.services.gmail_service.GmailService  (deferred import)
-    - app.core.config.settings                 (deferred import)
-    - app.graph.nodes.SessionLocal             (top-level import)
-    - app.graph.nodes.RankingRepository        (top-level import)
     """
     if gmail_mock is None:
         gmail_mock = MagicMock()
@@ -72,7 +59,6 @@ def _run_node(state: dict, gmail_mock=None, repo_overrides: dict = None):
     overrides = repo_overrides or {}
     default_job = _make_job()
     default_profile = _make_profile("c1", "Alice", "alice@example.com")
-    default_application = _make_application("PENDING")
 
     mock_settings = MagicMock()
     mock_settings.INTERVIEW_SCHEDULING_URL = "https://calendly.com/test"
@@ -86,8 +72,9 @@ def _run_node(state: dict, gmail_mock=None, repo_overrides: dict = None):
         mock_sl.return_value = MagicMock()
         mock_repo.get_job_by_id.return_value = overrides.get("job", default_job)
         mock_repo.get_candidate_profile.return_value = overrides.get("profile", default_profile)
-        mock_repo.get_application.return_value = overrides.get("application", default_application)
+        mock_repo.check_already_invited.return_value = overrides.get("already_invited", (False, None))
         mock_repo.mark_interview_invited.return_value = None
+        mock_repo.record_invitation.return_value = MagicMock()
 
         from app.graph.nodes import send_interview_emails_node
         return send_interview_emails_node(state)
@@ -104,10 +91,14 @@ class TestSendInterviewEmailsNode:
         result = _run_node({"job_id": "job1", "approved_candidates": ["c1"]})
         assert "email_results" in result
 
-    def test_sent_status_for_successful_candidate(self):
-        """A candidate with valid email and no prior invitation gets status=sent."""
+    def test_sent_status_and_candidate_name_for_successful_candidate(self):
+        """A candidate with valid email and no prior invitation gets status=sent and candidate_name."""
         result = _run_node({"job_id": "job1", "approved_candidates": ["c1"]})
-        assert result["email_results"][0]["status"] == "sent"
+        item = result["email_results"][0]
+        assert item["status"] == "sent"
+        assert item["candidate_name"] == "Alice"
+        assert item["email"] == "alice@example.com"
+        assert item["error"] is None
 
     def test_message_id_stored_on_success(self):
         """Successful send stores the Gmail message ID."""
@@ -142,8 +133,9 @@ class TestSendInterviewEmailsNode:
             mock_sl.return_value = MagicMock()
             mock_repo.get_job_by_id.return_value = _make_job()
             mock_repo.get_candidate_profile.side_effect = lambda db, cid: profiles[cid]
-            mock_repo.get_application.return_value = _make_application("PENDING")
+            mock_repo.check_already_invited.return_value = (False, None)
             mock_repo.mark_interview_invited.return_value = None
+            mock_repo.record_invitation.return_value = MagicMock()
 
             from app.graph.nodes import send_interview_emails_node
             result = send_interview_emails_node({
@@ -186,8 +178,9 @@ class TestSendInterviewEmailsNode:
             mock_sl.return_value = MagicMock()
             mock_repo.get_job_by_id.return_value = _make_job()
             mock_repo.get_candidate_profile.side_effect = lambda db, cid: profiles[cid]
-            mock_repo.get_application.return_value = _make_application("PENDING")
+            mock_repo.check_already_invited.return_value = (False, None)
             mock_repo.mark_interview_invited.return_value = None
+            mock_repo.record_invitation.return_value = MagicMock()
 
             from app.graph.nodes import send_interview_emails_node
             result = send_interview_emails_node({
@@ -225,34 +218,36 @@ class TestSendInterviewEmailsNode:
         assert result["email_results"] == []
         gmail.send_interview_email.assert_not_called()
 
-    def test_missing_profile_skipped(self):
-        """Candidate with no profile record is skipped gracefully."""
+    def test_missing_profile_recorded_as_failed(self):
+        """Candidate with no profile record is recorded as failed."""
         result = _run_node(
             {"job_id": "job1", "approved_candidates": ["c1"]},
             repo_overrides={"profile": None},
         )
-        assert result["email_results"][0]["status"] == "skipped"
+        assert result["email_results"][0]["status"] == "failed"
         assert "not found" in result["email_results"][0]["error"]
 
-    def test_missing_email_skipped(self):
-        """Candidate with empty email address is skipped gracefully."""
+    def test_missing_email_recorded_as_failed(self):
+        """Candidate with empty email address is recorded as failed."""
         profile_no_email = _make_profile("c1", "Alice", "")
         result = _run_node(
             {"job_id": "job1", "approved_candidates": ["c1"]},
             repo_overrides={"profile": profile_no_email},
         )
-        assert result["email_results"][0]["status"] == "skipped"
+        assert result["email_results"][0]["status"] == "failed"
         assert "email address" in result["email_results"][0]["error"]
 
-    def test_already_invited_candidate_skipped(self):
-        """Candidate already INTERVIEW_INVITED is skipped (duplicate protection)."""
-        already_invited = _make_application("INTERVIEW_INVITED")
+    def test_already_invited_candidate_recorded_as_already_sent(self):
+        """Candidate already invited gets status=already_sent and no new email is sent."""
+        gmail = MagicMock()
         result = _run_node(
             {"job_id": "job1", "approved_candidates": ["c1"]},
-            repo_overrides={"application": already_invited},
+            gmail_mock=gmail,
+            repo_overrides={"already_invited": (True, "PREV_MSG_123")},
         )
-        assert result["email_results"][0]["status"] == "skipped"
-        assert "previous run" in result["email_results"][0]["error"]
+        assert result["email_results"][0]["status"] == "already_sent"
+        assert result["email_results"][0]["message_id"] == "PREV_MSG_123"
+        gmail.send_interview_email.assert_not_called()
 
     def test_job_not_found_all_candidates_failed(self):
         """If the job record is missing, all candidates are recorded as failed."""
@@ -285,8 +280,9 @@ class TestSendInterviewEmailsNode:
             mock_sl.return_value = MagicMock()
             mock_repo.get_job_by_id.return_value = _make_job()
             mock_repo.get_candidate_profile.side_effect = lambda db, cid: profiles[cid]
-            mock_repo.get_application.return_value = _make_application("PENDING")
+            mock_repo.check_already_invited.return_value = (False, None)
             mock_repo.mark_interview_invited.return_value = None
+            mock_repo.record_invitation.return_value = MagicMock()
 
             from app.graph.nodes import send_interview_emails_node
             result = send_interview_emails_node({
@@ -297,3 +293,4 @@ class TestSendInterviewEmailsNode:
         assert len(result["email_results"]) == len(approved)
         result_ids = {r["candidate_id"] for r in result["email_results"]}
         assert result_ids == set(approved)
+

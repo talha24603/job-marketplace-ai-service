@@ -16,11 +16,13 @@ Future extension points:
   - Add get_cached_evaluation(db, job_id, candidate_id) when caching is added.
   - Add save_evaluation(db, ...) to persist ranking results.
 """
+import datetime
 import logging
 
 from sqlalchemy.orm import Session
 
 from app.models.employee_profile import EmployeeProfile
+from app.models.interview_invitation import InterviewInvitation
 from app.models.job import JobPost
 from app.models.job_application import JobApplication
 
@@ -110,3 +112,110 @@ class RankingRepository:
                 job_id,
                 INTERVIEW_INVITED_STATUS,
             )
+
+    @staticmethod
+    def get_invitation(
+        db: Session, job_id: str, candidate_id: str
+    ) -> InterviewInvitation | None:
+        """
+        Return the InterviewInvitation record for the given job and candidate, or None.
+        """
+        return (
+            db.query(InterviewInvitation)
+            .filter(
+                InterviewInvitation.job_id == job_id,
+                InterviewInvitation.candidate_id == candidate_id,
+            )
+            .first()
+        )
+
+    @staticmethod
+    def get_invitations_by_job(
+        db: Session, job_id: str
+    ) -> list[InterviewInvitation]:
+        """
+        Return all InterviewInvitation records associated with a given job_id.
+        """
+        return (
+            db.query(InterviewInvitation)
+            .filter(InterviewInvitation.job_id == job_id)
+            .order_by(InterviewInvitation.created_at.asc())
+            .all()
+        )
+
+    @staticmethod
+    def record_invitation(
+        db: Session,
+        job_id: str,
+        candidate_id: str,
+        email: str,
+        status: str,
+        gmail_message_id: str | None = None,
+        error: str | None = None,
+        sent_at: datetime.datetime | None = None,
+    ) -> InterviewInvitation:
+        """
+        Upsert an InterviewInvitation record for a candidate and job.
+        Commits immediately per-candidate.
+        """
+        invitation = (
+            db.query(InterviewInvitation)
+            .filter(
+                InterviewInvitation.job_id == job_id,
+                InterviewInvitation.candidate_id == candidate_id,
+            )
+            .first()
+        )
+
+        if invitation is None:
+            invitation = InterviewInvitation(
+                job_id=job_id,
+                candidate_id=candidate_id,
+                email=email,
+                status=status,
+                gmail_message_id=gmail_message_id,
+                error=error,
+                sent_at=sent_at,
+            )
+            db.add(invitation)
+        else:
+            invitation.email = email or invitation.email
+            invitation.status = status
+            if gmail_message_id is not None:
+                invitation.gmail_message_id = gmail_message_id
+            if error is not None:
+                invitation.error = error
+            if sent_at is not None:
+                invitation.sent_at = sent_at
+
+        db.commit()
+        db.refresh(invitation)
+        return invitation
+
+    @staticmethod
+    def check_already_invited(
+        db: Session, candidate_id: str, job_id: str
+    ) -> tuple[bool, str | None]:
+        """
+        Check if an invitation has already been successfully sent to this candidate for this job.
+
+        Only trusts an InterviewInvitation row with status='sent' AND a non-null
+        gmail_message_id as proof of delivery. Anything else (pending, failed,
+        or a stale JobApplication status) is treated as not-yet-sent so the
+        workflow retries cleanly.
+
+        Returns:
+            (is_already_sent, message_id)
+        """
+        invitation = (
+            db.query(InterviewInvitation)
+            .filter(
+                InterviewInvitation.job_id == job_id,
+                InterviewInvitation.candidate_id == candidate_id,
+            )
+            .first()
+        )
+        if invitation and invitation.status == "sent" and invitation.gmail_message_id:
+            return True, invitation.gmail_message_id
+
+        return False, None

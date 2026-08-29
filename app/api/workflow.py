@@ -13,9 +13,13 @@ POST /jobs/{job_id}/workflow/start
 POST /jobs/{job_id}/workflow/approve
     Resumes a paused workflow run by supplying the approved candidate IDs.
     Uses LangGraph's ``Command(resume=...)`` mechanism.
+
+GET /jobs/{job_id}/workflow/{thread_id}/email-results
+    Retrieves the email invitation delivery results for a given workflow thread.
 """
 from __future__ import annotations
 
+import logging
 import uuid
 
 from fastapi import APIRouter, HTTPException, status
@@ -27,8 +31,11 @@ from app.schemas.workflow import (
     EmailResult,
     WorkflowApproveRequest,
     WorkflowApproveResponse,
+    WorkflowEmailResultsResponse,
     WorkflowStartResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -75,6 +82,7 @@ def start_workflow(job_id: str) -> WorkflowStartResponse:
             detail=message,
         )
     except Exception as exc:
+        logger.exception("Unexpected error while starting workflow for job_id='%s'", job_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An unexpected error occurred while starting the workflow: {exc}",
@@ -138,6 +146,7 @@ def approve_workflow(
             config=config,
         )
     except Exception as exc:
+        logger.exception("Unexpected error while resuming workflow thread_id='%s'", body.thread_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"An unexpected error occurred while resuming the workflow: {exc}",
@@ -151,10 +160,80 @@ def approve_workflow(
         EmailResult(**r) for r in raw_email_results
     ]
 
+    sent_count = sum(1 for r in email_results if r.status in ("sent", "already_sent"))
+    failed_count = sum(1 for r in email_results if r.status == "failed")
+    workflow_status = "completed_with_errors" if failed_count > 0 else "completed"
+
     return WorkflowApproveResponse(
         message="Interview invitations processed.",
         thread_id=body.thread_id,
-        status="completed",
+        status=workflow_status,
         approved_candidates=approved,
+        sent_count=sent_count,
+        failed_count=failed_count,
         email_results=email_results,
     )
+
+
+# ---------------------------------------------------------------------------
+# GET /jobs/{job_id}/workflow/{thread_id}/email-results
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/{job_id}/workflow/{thread_id}/email-results",
+    response_model=WorkflowEmailResultsResponse,
+    summary="Get email invitation delivery results for a workflow thread",
+    description=(
+        "Retrieves the per-candidate email status, message IDs, and error summaries "
+        "for the given workflow thread."
+    ),
+    tags=["Workflow"],
+)
+def get_workflow_email_results(
+    job_id: str,
+    thread_id: str,
+) -> WorkflowEmailResultsResponse:
+    """
+    Retrieve email delivery results for a given job and thread_id.
+    """
+    config = {"configurable": {"thread_id": thread_id}}
+
+    try:
+        state_snapshot = app_graph.get_state(config)
+    except Exception as exc:
+        logger.exception("Error reading workflow state for thread_id='%s'", thread_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"An error occurred while retrieving workflow state: {exc}",
+        )
+
+    if not state_snapshot or not state_snapshot.values:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workflow thread '{thread_id}' not found.",
+        )
+
+    state_values = state_snapshot.values
+    thread_job_id = state_values.get("job_id")
+    if thread_job_id and thread_job_id != job_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Workflow thread '{thread_id}' belongs to job '{thread_job_id}', not '{job_id}'.",
+        )
+
+    raw_email_results = state_values.get("email_results", [])
+    email_results = [EmailResult(**r) for r in raw_email_results]
+
+    sent_count = sum(1 for r in email_results if r.status in ("sent", "already_sent"))
+    failed_count = sum(1 for r in email_results if r.status == "failed")
+    workflow_status = "completed_with_errors" if failed_count > 0 else ("completed" if email_results else "pending")
+
+    return WorkflowEmailResultsResponse(
+        job_id=job_id,
+        thread_id=thread_id,
+        status=workflow_status,
+        sent_count=sent_count,
+        failed_count=failed_count,
+        email_results=email_results,
+    )
+

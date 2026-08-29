@@ -1,4 +1,4 @@
-﻿"""
+"""
 tests/conftest.py
 ------------------
 Pytest configuration that mocks the SQLAlchemy engine and SessionLocal
@@ -37,3 +37,23 @@ _mock_session_module.SessionLocal = MagicMock()
 _mock_session_module.get_db = MagicMock()
 _mock_session_module.engine = MagicMock()
 sys.modules["app.db.session"] = _mock_session_module
+
+# ------------------------------------------------------------------
+# Mock PostgreSQL checkpointer for LangGraph in test environment
+# ------------------------------------------------------------------
+from langgraph.checkpoint.memory import MemorySaver
+
+def _make_mock_saver(pool=None):
+    saver = MemorySaver()
+    saver.setup = MagicMock()
+    return saver
+
+_mock_pg_saver = MagicMock()
+_mock_pg_saver.PostgresSaver = _make_mock_saver
+sys.modules["langgraph.checkpoint.postgres"] = _mock_pg_saver
+
+_mock_psycopg_pool = MagicMock()
+_mock_psycopg_pool.ConnectionPool = MagicMock()
+sys.modules["psycopg_pool"] = _mock_psycopg_pool
+
+
